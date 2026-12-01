@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Вестмарш — календарь игр
 // @namespace    https://vestmarch.noncensored.ru/
-// @version      1.11.1
-// @description  Лента-календарь над списком игр (свои игры, отметки «занят», накладки) и на странице «Простой» — подсказки в карточках проектов (проверка или вклад), кнопка «Влить все ОД», пустая «История ручных изменений» скрыта; на «Расследованиях» — шанс успеха на кнопках проверок. Звёздочки у пунктов меню — избранное в шапке.
+// @version      1.12.0
+// @description  Лента-календарь над списком игр (свои игры, отметки «занят», накладки) и на странице «Простой» — подсказки в карточках проектов (проверка или вклад), кнопка «Влить все ОД», пустая «История ручных изменений» скрыта, под моралью — сколько ОД в день вырабатывают все играющие; на «Расследованиях» — шанс успеха на кнопках проверок. Звёздочки у пунктов меню — избранное в шапке.
 // @homepageURL  https://malan-x.github.io/vestmarch-calendar/
 // @updateURL    https://malan-x.github.io/vestmarch-calendar/vestmarch-calendar.user.js
 // @downloadURL  https://malan-x.github.io/vestmarch-calendar/vestmarch-calendar.user.js
@@ -1705,6 +1705,161 @@
     }
   }
 
+  // ---- Сколько ОД в день вырабатывают все вместе (шапка «Простого», под моралью) ----
+  // Каждый день в 00:00 (+5) сайт пополняет ОД персонажа до максимума: уровень (не выше 7) плюс мораль, а остаток
+  // сгорает в отдых или проект с подпиской — значит, за сутки персонаж вырабатывает свой максимум ОД.
+  // Считаем живых, свободных и не заблокированных персонажей игроков, которые были хоть на одной игре за 3 недели —
+  // любым своим персонажем, тогда в счёт идут все его персонажи. NPC мастеров (владелец с ролью «мастер») не считаем.
+  const DT_ACTIVE_DAYS = 21;
+  const DT_TOTAL_TTL_MS = 10 * 60_000;
+  const DT_TOTAL_ID = 'vmdt-ap-total';
+  let dtTotal = null;
+  let dtTotalLoading = null;
+  let dtTotalError = null;
+  const dtSignups = new Map(); // id прошедшей игры → записи на неё (после игры не меняются)
+
+  const plural = (n, one, few, many) => {
+    const a = Math.abs(n) % 100;
+    const b = a % 10;
+    return a > 10 && a < 20 ? many : b === 1 ? one : b >= 2 && b <= 4 ? few : many;
+  };
+  async function pool(items, limit, fn) {
+    let next = 0;
+    const worker = async () => {
+      while (next < items.length) await fn(items[next++]);
+    };
+    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  }
+
+  // Максимум ОД — функцией сайта (как в «ОД до N» на странице), иначе той же формулой, что у сайта в ноябре 2026.
+  function dtApRule() {
+    const m = siteModule(40386, ['DB', 'oG'], ['apModifierEnabled']);
+    if (m) {
+      return (level, morale, cfg) => m.DB(level, morale, { apModifierEnabled: cfg.apModifierEnabled, apBonus: m.oG(morale, cfg) });
+    }
+    return (level, morale, cfg) => {
+      if (!Number.isFinite(level) || level < 1) return 1;
+      const base = Math.min(7, Math.floor(level));
+      if (cfg.apModifierEnabled === false) return base;
+      const bonus = cfg.tierEffects?.[String(morale)]?.apBonus ?? (morale >= 3 ? 2 : morale >= 1 ? 1 : morale <= -2 ? -1 : 0);
+      return Math.max(1, base + Math.max(-2, Math.min(2, bonus)));
+    };
+  }
+
+  async function dtLoadTotal() {
+    const [chars, games, settings, profiles] = await Promise.all([
+      rpcNs('characters', 'FetchCharacters', []),
+      rpc('FetchGameSessions', []),
+      rpcNs('settings', 'FetchSettings', []),
+      rpcNs('profiles', 'FetchProfiles', []).catch(() => null), // роли; без них мастерами считаем ведущих игр
+    ]);
+    const now = Date.now();
+    const since = now - DT_ACTIVE_DAYS * 86_400_000;
+    const recent = (games || []).filter((g) => {
+      const t = Date.parse(g?.startsAt);
+      return g && !g.isTest && !/cancel/i.test(g.status || '') && t >= since && t <= now;
+    });
+    let failed = 0;
+    await pool(recent.filter((g) => !dtSignups.has(g.id)), 3, async (g) => {
+      try {
+        dtSignups.set(g.id, (await rpc('FetchGameSignups', [g.id])) || []);
+      } catch {
+        failed++;
+      }
+    });
+    const active = new Set();
+    for (const g of recent) for (const s of dtSignups.get(g.id) || []) if (s?.playerId) active.add(s.playerId);
+
+    const list = (chars || []).filter((c) => c && !c.isTest);
+    const roles = Array.isArray(profiles) ? new Map(profiles.filter(Boolean).map((p) => [p.id, p.role])) : null;
+    const gameMasters = new Set((games || []).map((g) => g?.masterId).filter(Boolean));
+    const isMaster = (owner) => (roles ? roles.get(owner) === 'master' : gameMasters.has(owner));
+    const morale = Number(settings?.strongholdMorale) || 0;
+    const cfg = settings?.strongholdMoraleConfig || {};
+    const apMax = dtApRule();
+    const r = {
+      at: Date.now(), total: 0, base: 0, chars: 0, players: 0, games: recent.length, failed,
+      morale, moraleLabel: cfg.tierLabels?.[String(morale)] || '', rolesKnown: !!roles,
+      onlyMine: new Set(list.map((c) => c.ownerId)).size <= 1, // сайт отдал игроку только его персонажей
+      skipped: { inactive: 0, master: 0, dead: 0, captured: 0, blocked: 0 },
+    };
+    const owners = new Set();
+    for (const c of list) {
+      if (isMaster(c.ownerId)) r.skipped.master++;
+      else if (c.isDead) r.skipped.dead++;
+      else if (c.isCaptured) r.skipped.captured++;
+      else if (c.isActive === false) r.skipped.blocked++;
+      else if (!active.has(c.ownerId)) r.skipped.inactive++;
+      else {
+        const level = Number(c.level) || 1;
+        r.total += apMax(level, morale, cfg);
+        r.base += apMax(level, 0, { ...cfg, apModifierEnabled: false });
+        r.chars++;
+        owners.add(c.ownerId);
+      }
+    }
+    r.players = owners.size;
+    return r;
+  }
+
+  function dtTotalRefresh(force) {
+    if (dtTotalLoading) return;
+    if (!force && dtTotal && Date.now() - dtTotal.at < DT_TOTAL_TTL_MS) return;
+    dtTotalLoading = dtLoadTotal()
+      .then((r) => { dtTotal = r; dtTotalError = null; })
+      .catch((e) => { dtTotalError = e; })
+      .finally(() => { dtTotalLoading = null; schedule(); });
+  }
+
+  function dtTotalNode() {
+    const t = dtTotal;
+    if (dtTotalError || !t || t.onlyMine) {
+      const text = dtTotalError ? `ОД на всех: не удалось посчитать — ${dtTotalError.message}`
+        : !t ? 'ОД на всех: считаю…'
+          : 'ОД на всех: сайт показывает вам только ваших персонажей — посчитать на всех не получится';
+      return h('p', { id: DT_TOTAL_ID, class: 'vmdt-ap-total is-none' }, text);
+    }
+    const s = t.skipped;
+    const skip = [
+      [s.inactive, 'персонажи игроков, не игравших 3 недели'],
+      [s.master, 'NPC мастеров'],
+      [s.dead, 'погибшие'],
+      [s.captured, 'в плену'],
+      [s.blocked, 'заблокированные'],
+    ].filter(([n]) => n > 0).map(([n, what]) => `${what} — ${n}`);
+    const moraleDelta = t.total - t.base;
+    const tip = 'Подсказка закладки «Календарь Вестмарша». Каждый день в 00:00 (+5) ОД пополняются до максимума: '
+      + 'уровень персонажа (не выше 7) плюс мораль Оплота, а неиспользованные сгорают в отдых или проект с подпиской, — '
+      + 'поэтому за сутки персонаж вырабатывает свой максимум ОД. Игрок считается играющим, если записывался хоть на одну '
+      + `игру за последние 3 недели (таких игр ${t.games}); тогда считаются все его живые персонажи. `
+      + (t.rolesKnown ? 'NPC мастеров — персонажи пользователей с ролью «мастер».'
+        : 'Роли пользователей недоступны — NPC мастеров считаются персонажи ведущих игр.')
+      + (t.failed ? ` Не загрузились записи на ${t.failed} ${plural(t.failed, 'игру', 'игры', 'игр')} — число может быть занижено.` : '');
+    return h('div', { id: DT_TOTAL_ID, class: 'vmdt-ap-total', title: tip },
+      h('p', { class: 'vmdt-ap-line' },
+        h('b', null, `≈ ${t.total} ОД в день на всех`),
+        ` · ${t.chars} ${plural(t.chars, 'персонаж', 'персонажа', 'персонажей')} у ${t.players} ${plural(t.players, 'игрока', 'игроков', 'игроков')}`,
+        moraleDelta ? `, из них мораль${t.moraleLabel ? ` «${t.moraleLabel}»` : ''} ${signed(moraleDelta)}` : ''),
+      skip.length ? h('p', { class: 'vmdt-ap-skip' }, `Не считаются: ${skip.join(', ')}.`) : null);
+  }
+
+  // Строка — последним абзацем в блоке морали в шапке «Простого» (его рисует React, поэтому только после гидратации).
+  function ensureApTotal() {
+    if (!isDowntimePage()) return;
+    const host = document.querySelector('.downtime-head .downtime-morale-effects');
+    if (!host || !reactReady(host)) return;
+    if (!dtTotal && !dtTotalLoading && !dtTotalError) dtTotalRefresh(false);
+    const old = document.getElementById(DT_TOTAL_ID);
+    const node = dtTotalNode();
+    node.dataset.key = `${node.textContent}|${node.title || ''}`;
+    if (old && old.parentElement === host && old.dataset.key === node.dataset.key) {
+      if (host.lastElementChild !== old) host.append(old); // React дописал подсказку морали ниже — переставляем
+      return;
+    }
+    old?.remove();
+    host.append(node);
+  }
+
   // ---------- «Расследования»: шанс успеха на кнопках проверок ----------
   // Правила этапа: любое действие (проверка или пассивный вклад) даёт +1 к прогрессу, провал проверки увеличивает счётчик
   // провалов. Истощения за провал нет, натуральные 20 и 1 — просто успех и провал. Поэтому показываем только шанс успеха:
@@ -2025,6 +2180,7 @@
       ensureCardHints();
       ensurePourButtons();
       ensureHistoryBlocks();
+      ensureApTotal();
       ensureInvestigationOdds();
       ensureFavorites();
     });
@@ -2034,6 +2190,10 @@
     if (document.visibilityState !== 'visible') return;
     if (isGamesPage() && document.getElementById(ROOT_ID)) refresh(false);
     if (isDowntimePage() && document.querySelector('li.downtime-card')) dtRefresh(false);
+    if (isDowntimePage() && document.getElementById(DT_TOTAL_ID)) {
+      dtTotalError = null; // после ошибки пробуем снова, когда вкладку открыли опять
+      dtTotalRefresh(false);
+    }
     if (isInvestigationsPage() && invCheckButtons().length) invRefresh(false);
   };
 
@@ -2119,6 +2279,11 @@ main.main:has(> #vmcal) > :not(#vmcal) { width: auto; max-width: none; margin-in
 [data-theme=dark] .downtime-card .downtime-card-actions button.btn[data-vmdt-check] { border-color: hsl(var(--vmdt-h) var(--vmdt-s, 60%) 55%);
   color: hsl(var(--vmdt-h) var(--vmdt-s, 70%) 72%); background: hsl(var(--vmdt-h) var(--vmdt-s, 60%) 50% / .2); }
 .downtime-card details.downtime-adjustment-history[data-vmdt-empty] { display: none; }
+.vmdt-ap-total { margin: .45rem 0 0; padding-top: .4rem; border-top: 1px dashed var(--line); font-size: .84rem; line-height: 1.4; }
+.vmdt-ap-total p { margin: 0; }
+.vmdt-ap-total b { color: var(--ink); }
+.vmdt-ap-total.is-none, .vmdt-ap-skip { color: var(--ink-soft); }
+.vmdt-ap-skip { margin-top: .15rem !important; font-size: .78rem; }
 .downtime-card .downtime-card-actions button.btn[data-vmdt-best] { box-shadow: 0 0 0 2px hsl(130 55% 38%), 0 0 0 5px hsl(130 55% 40% / .2); }
 @media (max-width: 640px) {
   .vmdt-verdict { text-align: left; }
