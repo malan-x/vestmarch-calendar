@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Вестмарш — календарь игр
 // @namespace    https://vestmarch.noncensored.ru/
-// @version      1.12.0
-// @description  Лента-календарь над списком игр (свои игры, отметки «занят», накладки) и на странице «Простой» — подсказки в карточках проектов (проверка или вклад), кнопка «Влить все ОД», пустая «История ручных изменений» скрыта, под моралью — сколько ОД в день вырабатывают все играющие; на «Расследованиях» — шанс успеха на кнопках проверок. Звёздочки у пунктов меню — избранное в шапке.
+// @version      1.14.0
+// @description  Лента-календарь над списком игр (свои игры, отметки «занят», накладки) и на странице «Простой» — подсказки в карточках проектов (проверка или вклад), кнопка «Влить все ОД», избранные проекты (звёздочка) — в самом верху списка, пустая «История ручных изменений» скрыта, под моралью — сколько ОД в день вырабатывают все играющие; на «Расследованиях» — шанс успеха на кнопках проверок. Звёздочки у пунктов меню — избранное в шапке.
 // @homepageURL  https://malan-x.github.io/vestmarch-calendar/
 // @updateURL    https://malan-x.github.io/vestmarch-calendar/vestmarch-calendar.user.js
 // @downloadURL  https://malan-x.github.io/vestmarch-calendar/vestmarch-calendar.user.js
@@ -15,8 +15,9 @@
 (function () {
   'use strict';
   if (location.hostname !== 'vestmarch.noncensored.ru') return;
+  const VERSION = '1.14.0'; // держать равной @version в шапке
   if (window.__vmcalLoaded) return; // защита от повторного запуска (скрипт + закладка)
-  window.__vmcalLoaded = true;
+  window.__vmcalLoaded = VERSION; // по ней в консоли видно, какая версия работает на странице
 
   // ---------- настройки ----------
   const MIN_DAYS = 7;          // лента показывает минимум столько дней от сегодняшнего
@@ -1205,7 +1206,21 @@
       isMultitool: mt ? mt._s : (name) => /мультиинструмент|manifold/i.test(name || ''),
       buildRules: rules ? rules.KG : null,
       fetchReferences: refs ? refs.K7 : () => rpcNs('references', 'FetchReferences', []),
+      // умения класса, которые персонаж уже получил (класс, уровень, подкласс) — по справочнику сайта
+      classGrants: rules && typeof rules.kh === 'function' ? rules.kh : null,
     };
+  }
+
+  // «Надёжный талант» (у плута с 7-го уровня по справочнику сайта): в проверке навыка или инструмента с владением
+  // выпавшие на d20 2–9 считаются как 10. Натуральная 1 так и остаётся провалом.
+  function hasReliableTalent(base, char) {
+    try {
+      if (base.helpers.classGrants && base.rules) {
+        return (base.helpers.classGrants(char, base.rules) || []).some((g) => g && (g.ruleKey === 'rogue-reliable-talent'
+          || g.id === 'rogue-reliable-talent' || /над[её]жн\S*\s+талант/i.test(`${g.label || ''} ${g.displayName || ''} ${g.name || ''}`)));
+      }
+    } catch { /* ниже — по классу и уровню */ }
+    return String(char.className || '').trim() === 'Плут' && (Number(char.level) || 0) >= 7;
   }
 
   // Справочник один на всех и меняется редко — грузим один раз за сессию (как и сам сайт).
@@ -1320,12 +1335,13 @@
   // Вероятности на d20: натуральная 20 — крит. успех, натуральная 1 — крит. провал, остальное — сравнение с СЛ.
   // s — все успехи (включая натуральную 20), cs — из них крит. успехи, f — обычные провалы, c — натуральная 1.
   // С преимуществом берётся бо́льшая из двух костей: P(выпало r) = (2r − 1) / 400.
-  function dtOdds(mod, dc, adv = false) {
+  // reliable — «Надёжный талант»: выпавшие 2–9 считаются как 10 (натуральные 1 и 20 — как обычно).
+  function dtOdds(mod, dc, adv = false, reliable = false) {
     const w = (r) => (adv ? (2 * r - 1) / 400 : 1 / 20);
     let s = 0;
     let f = 0;
     for (let r = 2; r <= 19; r++) {
-      if (r + mod >= dc) s += w(r);
+      if ((reliable ? Math.max(r, 10) : r) + mod >= dc) s += w(r);
       else f += w(r);
     }
     return { s: s + w(20), cs: w(20), f, c: w(1) };
@@ -1346,6 +1362,7 @@
     return {
       mod: (b.abilityMod || 0) + (b.pb || 0) + (b.orderBonus || 0) + (b.checkBonus || 0) - exhaustion,
       note: b.expertise ? 'экспертиза' : b.trained ? 'владение' : b.jackOfAllTrades ? 'мастер на все руки' : 'без владения',
+      proficient: !!(b.trained || b.expertise), // «мастер на все руки» — не владение
     };
   }
   function dtToolCheckMod(base, char, extras, tool, proficient, exhaustion) {
@@ -1371,13 +1388,15 @@
     // и персонаж этим инструментом владеет (или у него настроенный мультиинструмент).
     const advantage = (skill) => projectTools.some((t) => (t.relatedSkills || []).includes(skill)
       && (extras.multitool || !!toolProfs?.has(t.name)));
+    const talent = hasReliableTalent(dtBase, extras.full);
     const out = [];
     let failed = 0;
     for (const skill of project.skills || []) {
       try {
-        const { mod, note } = dtSkillCheck(dtBase, extras, skill, exhaustion);
+        const { mod, note, proficient } = dtSkillCheck(dtBase, extras, skill, exhaustion);
         const adv = advantage(skill);
-        out.push({ label: skill, note: note + (adv ? ', преимущество' : ''), adv, mod });
+        const reliable = talent && proficient;
+        out.push({ label: skill, note: note + (adv ? ', преимущество' : '') + (reliable ? ', надёжный талант' : ''), adv, reliable, mod });
       } catch { failed++; /* навык, которого функция сайта не знает */ }
     }
     if (T) {
@@ -1386,14 +1405,16 @@
           const proficient = extras.multitool || !!toolProfs?.has(tool.name);
           const owned = extras.items.some((it) => dtSameName(it?.name, tool.name));
           if (!proficient && !owned) continue; // ни владения, ни инструмента — такой проверки у персонажа нет
-          const note = extras.multitool ? 'мультиинструмент' : proficient ? 'владение' : 'свой, без владения';
-          out.push({ label: tool.name, note, adv: false, mod: dtToolCheckMod(dtBase, char, extras, tool, proficient, exhaustion) });
+          const reliable = talent && proficient;
+          const note = (extras.multitool ? 'мультиинструмент' : proficient ? 'владение' : 'свой, без владения')
+            + (reliable ? ', надёжный талант' : '');
+          out.push({ label: tool.name, note, adv: false, reliable, mod: dtToolCheckMod(dtBase, char, extras, tool, proficient, exhaustion) });
         } catch { failed++; }
       }
     }
     const dc = Number(project.checkDc) || 0;
     for (const o of out) {
-      o.odds = dtOdds(o.mod, dc, o.adv);
+      o.odds = dtOdds(o.mod, dc, o.adv, o.reliable);
       o.gain = dtGain(o.odds);
     }
     out.sort((a, b) => b.gain - a.gain || b.mod - a.mod);
@@ -1410,7 +1431,12 @@
     return d === 0 ? '±0%' : `${d > 0 ? '+' : '−'}${Math.abs(d)}%`;
   };
   const tone = (gain) => (gain >= 1.02 ? 'is-good' : gain <= 0.98 ? 'is-bad' : 'is-even');
-  const dtCardTitle = (card) => card.querySelector('.downtime-card-main > strong')?.firstChild?.textContent?.trim() ?? '';
+  // Название проекта — первый текстовый узел заголовка карточки (перед ним может стоять наша звёздочка избранного).
+  const dtCardTitle = (card) => {
+    const strong = card.querySelector('.downtime-card-main > strong');
+    const text = strong ? [...strong.childNodes].find((n) => n.nodeType === 3 && n.textContent.trim()) : null;
+    return text?.textContent?.trim() ?? '';
+  };
 
   // Насколько проверка лучше вклада «+1» и как это показать. Проверка выгоднее меньше чем на 10% — «незначительно»,
   // нейтральный серый, без подсветки кнопок. Выгоднее на 10%+ — от салатового к зелёному (+40% и выше).
@@ -1442,7 +1468,8 @@
   function dtVerdict(options, char, title) {
     const tip = 'Подсказка закладки «Календарь Вестмарша»: на сколько больше (или меньше) прогресса на каждое ОД даёт проверка '
       + 'лучшим навыком, чем вклад «+1». Учтено: успех +2, натуральная 20 — +3, провал — истощение, натуральная 1 — два истощения; '
-      + 'снять истощение стоит 2 ОД; преимущество — если персонаж владеет связанным с навыком инструментом проекта.';
+      + 'снять истощение стоит 2 ОД; преимущество — если персонаж владеет связанным с навыком инструментом проекта; '
+      + '«Надёжный талант» плута — в проверке с владением выпавшие 2–9 считаются как 10.';
     if (!options.length) {
       const node = h('div', { class: 'vmdt-verdict is-none', title: tip }, options.broken
         ? 'Подсказка закладки не смогла посчитать проверку — похоже, сайт поменял расчёт навыков'
@@ -1455,7 +1482,8 @@
     const rows = options.map((o) => h('li', {
       class: 'vmdt-row',
       style: dtToneStyle(o.gain),
-      title: `${o.adv ? 'с преимуществом: ' : ''}успех ${pct(o.odds.s)} (из них натуральная 20 — ${pct(o.odds.cs)}, +3), провал ${pct(o.odds.f)}, `
+      title: `${[o.adv && 'с преимуществом', o.reliable && 'надёжный талант: 2–9 на d20 считаются как 10'].filter(Boolean).join(', ')}`
+        + `${o.adv || o.reliable ? ' — ' : ''}успех ${pct(o.odds.s)} (из них натуральная 20 — ${pct(o.odds.cs)}, +3), провал ${pct(o.odds.f)}, `
         + `натуральная 1 — ${pct(o.odds.c)}; 10 ОД → ${per10(o.gain)} прогресса вместо 10`,
     },
       h('span', { class: 'vmdt-skill' }, `${o.label} ${signed(o.mod)}`, h('span', { class: 'vmdt-note' }, ` · ${o.note}`)),
@@ -1464,7 +1492,8 @@
     const node = h('div', { class: 'vmdt-verdict', style: dtToneStyle(best.gain), title: tip },
       h('div', { class: 'vmdt-vline' },
         h('b', { class: 'vmdt-vpct' }, dtVerdictText(best.gain)),
-        h('span', { class: 'vmdt-vskill' }, ` · ${best.label} ${signed(best.mod)}${best.adv ? ' с преимуществом' : ''}`
+        h('span', { class: 'vmdt-vskill' }, ` · ${best.label} ${signed(best.mod)}${best.adv || best.reliable
+          ? ` с ${[best.adv && 'преимуществом', best.reliable && 'надёжным талантом'].filter(Boolean).join(' и ')}` : ''}`
           + `${exhaustion > 0 ? ` (с истощением −${exhaustion})` : ''}`),
       ),
       h('details', {
@@ -1705,6 +1734,88 @@
     }
   }
 
+  // ---- Избранные проекты: звёздочка перед названием, отмеченные — в самом верху своего списка ----
+  // Список у сайта — сетка (ul.downtime-list, display: grid), поэтому наверх поднимаем через CSS order, а карточки
+  // не переставляем: их рисует React, и чужая перестановка спутала бы ему порядок. Храним id проектов в localStorage
+  // сайта, только в этом браузере.
+  const DT_FAV_KEY = 'vmdt.favProjects.v1';
+  let dtFavCache = null;
+
+  function dtFavProjects() {
+    if (dtFavCache) return dtFavCache;
+    let raw = [];
+    try {
+      raw = JSON.parse(localStorage.getItem(DT_FAV_KEY) || '[]');
+    } catch { /* испорченная запись — начинаем с пустого */ }
+    dtFavCache = new Set((Array.isArray(raw) ? raw : []).filter((x) => typeof x === 'string' || typeof x === 'number').map(String));
+    return dtFavCache;
+  }
+
+  function dtToggleFavProject(id) {
+    if (!id) return;
+    const fav = dtFavProjects();
+    if (fav.has(id)) fav.delete(id);
+    else fav.add(id);
+    try {
+      localStorage.setItem(DT_FAV_KEY, JSON.stringify([...fav]));
+    } catch {
+      alert('Не удалось сохранить избранное: браузер не даёт писать в хранилище сайта.');
+    }
+    schedule();
+  }
+
+  // id проекта карточки: ключ React у <li> (сайт ставит туда id проекта), запасной путь — по названию.
+  function dtCardId(card) {
+    const known = dtBase?.loggedIn ? dtBase.allProjects : null;
+    try {
+      const fk = Object.keys(card).find((k) => k.startsWith('__reactFiber'));
+      const key = fk ? card[fk]?.key : null;
+      if (key != null && (!known || known.some((p) => String(p.id) === String(key)))) return String(key);
+    } catch { /* ниже — по названию */ }
+    const title = dtCardTitle(card);
+    const p = known && title ? known.find((x) => x.title === title) : null;
+    return p ? String(p.id) : null;
+  }
+
+  function ensureProjectFavs() {
+    if (!isDowntimePage()) return;
+    const cards = document.querySelectorAll('ul.downtime-list > li.downtime-card');
+    if (!cards.length) return;
+    const fav = dtFavProjects();
+    for (const card of cards) {
+      const head = card.querySelector('.downtime-card-main > strong');
+      if (!head || !reactReady(card)) continue;
+      const id = dtCardId(card);
+      let star = head.querySelector(':scope > .vmdt-star');
+      if (!id) { // не знаем, какой это проект, — отметить нечем
+        star?.remove();
+        dtMark(card, 'data-vmdt-fav', null);
+        continue;
+      }
+      if (!star) {
+        star = h('button', {
+          type: 'button', class: 'vmdt-star',
+          onclick: (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            dtToggleFavProject(e.currentTarget.dataset.id);
+          },
+        });
+      }
+      if (head.firstChild !== star) head.prepend(star); // React дорисовал заголовок — звёздочку снова в начало
+      const on = fav.has(id);
+      if (star.dataset.id !== id) star.dataset.id = id;
+      if (star.dataset.on !== String(on)) {
+        star.dataset.on = String(on);
+        star.textContent = on ? '★' : '☆';
+        star.title = on ? 'Убрать из избранного' : 'В избранное — проект будет в самом верху списка';
+        star.setAttribute('aria-label', star.title);
+        star.setAttribute('aria-pressed', String(on));
+      }
+      dtMark(card, 'data-vmdt-fav', on ? '' : null);
+    }
+  }
+
   // ---- Сколько ОД в день вырабатывают все вместе (шапка «Простого», под моралью) ----
   // Каждый день в 00:00 (+5) сайт пополняет ОД персонажа до максимума: уровень (не выше 7) плюс мораль, а остаток
   // сгорает в отдых или проект с подпиской — значит, за сутки персонаж вырабатывает свой максимум ОД.
@@ -1731,19 +1842,36 @@
     await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
   }
 
-  // Максимум ОД — функцией сайта (как в «ОД до N» на странице), иначе той же формулой, что у сайта в ноябре 2026.
-  function dtApRule() {
+  // Максимум ОД — функцией сайта (как в «ОД до N» на странице), иначе той же формулой, что у сайта в декабре 2026.
+  // Бонус морали берём из настроек Оплота (у каждого уровня морали — свой: сейчас +3 «Воодушевление» даёт +2),
+  // сайт ограничивает его от −2 до +2. bonus(мораль) — прибавка к максимуму, max(уровень, мораль) — максимум ОД;
+  // мораль null — без морали.
+  function dtApRule(settings) {
+    const cfg = settings?.strongholdMoraleConfig || {};
+    const levelCap = settings?.actionPointsLevelCap;
     const m = siteModule(40386, ['DB', 'oG'], ['apModifierEnabled']);
-    if (m) {
-      return (level, morale, cfg) => m.DB(level, morale, { apModifierEnabled: cfg.apModifierEnabled, apBonus: m.oG(morale, cfg) });
-    }
-    return (level, morale, cfg) => {
-      if (!Number.isFinite(level) || level < 1) return 1;
-      const base = Math.min(7, Math.floor(level));
-      if (cfg.apModifierEnabled === false) return base;
-      const bonus = cfg.tierEffects?.[String(morale)]?.apBonus ?? (morale >= 3 ? 2 : morale >= 1 ? 1 : morale <= -2 ? -1 : 0);
-      return Math.max(1, base + Math.max(-2, Math.min(2, bonus)));
+    const clamp = (b) => Math.max(-2, Math.min(2, Number.isFinite(b) ? b : 0));
+    const bonus = (morale) => {
+      if (m) {
+        try { return clamp(Number(m.oG(morale, cfg))); } catch { /* ниже — по настройкам */ }
+      }
+      if (cfg.apModifierEnabled === false) return 0;
+      return clamp(Number(cfg.tierEffects?.[String(morale)]?.apBonus ?? (morale >= 3 ? 2 : morale >= 1 ? 1 : morale <= -2 ? -1 : 0)));
     };
+    const max = (level, morale) => {
+      const b = morale == null ? 0 : bonus(morale);
+      if (m) {
+        try {
+          const v = m.DB(level, morale ?? 0, {
+            apModifierEnabled: morale != null && cfg.apModifierEnabled !== false, apBonus: b, actionPointsLevelCap: levelCap,
+          });
+          if (Number.isFinite(v)) return v;
+        } catch { /* ниже — та же формула */ }
+      }
+      if (!Number.isFinite(level) || level < 1) return 1;
+      return Math.max(1, Math.min(7, Math.floor(level)) + b);
+    };
+    return { bonus, max };
   }
 
   async function dtLoadTotal() {
@@ -1776,10 +1904,10 @@
     const isMaster = (owner) => (roles ? roles.get(owner) === 'master' : gameMasters.has(owner));
     const morale = Number(settings?.strongholdMorale) || 0;
     const cfg = settings?.strongholdMoraleConfig || {};
-    const apMax = dtApRule();
+    const ap = dtApRule(settings);
     const r = {
       at: Date.now(), total: 0, base: 0, chars: 0, players: 0, games: recent.length, failed,
-      morale, moraleLabel: cfg.tierLabels?.[String(morale)] || '', rolesKnown: !!roles,
+      morale, moraleLabel: cfg.tierLabels?.[String(morale)] || '', bonus: ap.bonus(morale), rolesKnown: !!roles,
       onlyMine: new Set(list.map((c) => c.ownerId)).size <= 1, // сайт отдал игроку только его персонажей
       skipped: { inactive: 0, master: 0, dead: 0, captured: 0, blocked: 0 },
     };
@@ -1792,8 +1920,8 @@
       else if (!active.has(c.ownerId)) r.skipped.inactive++;
       else {
         const level = Number(c.level) || 1;
-        r.total += apMax(level, morale, cfg);
-        r.base += apMax(level, 0, { ...cfg, apModifierEnabled: false });
+        r.total += ap.max(level, morale);
+        r.base += ap.max(level, null);
         r.chars++;
         owners.add(c.ownerId);
       }
@@ -1828,25 +1956,31 @@
       [s.blocked, 'заблокированные'],
     ].filter(([n]) => n > 0).map(([n, what]) => `${what} — ${n}`);
     const moraleDelta = t.total - t.base;
+    const moraleName = t.moraleLabel ? `«${t.moraleLabel}»` : signed(t.morale);
     const tip = 'Подсказка закладки «Календарь Вестмарша». Каждый день в 00:00 (+5) ОД пополняются до максимума: '
-      + 'уровень персонажа (не выше 7) плюс мораль Оплота, а неиспользованные сгорают в отдых или проект с подпиской, — '
-      + 'поэтому за сутки персонаж вырабатывает свой максимум ОД. Игрок считается играющим, если записывался хоть на одну '
+      + 'уровень персонажа (не выше 7) плюс бонус морали Оплота, а неиспользованные сгорают в отдых или проект с подпиской, — '
+      + 'поэтому за сутки персонаж вырабатывает свой максимум ОД. '
+      + `Сейчас мораль ${moraleName}: ${t.bonus ? `${signed(t.bonus)} к максимуму ОД каждого персонажа` : 'на ОД не влияет'} `
+      + '(бонус берётся из настроек Оплота на сайте). Игрок считается играющим, если записывался хоть на одну '
       + `игру за последние 3 недели (таких игр ${t.games}); тогда считаются все его живые персонажи. `
       + (t.rolesKnown ? 'NPC мастеров — персонажи пользователей с ролью «мастер».'
         : 'Роли пользователей недоступны — NPC мастеров считаются персонажи ведущих игр.')
-      + (t.failed ? ` Не загрузились записи на ${t.failed} ${plural(t.failed, 'игру', 'игры', 'игр')} — число может быть занижено.` : '');
+      + (t.failed ? ` Не загрузились записи на ${t.failed} ${plural(t.failed, 'игру', 'игры', 'игр')} — число может быть занижено.` : '')
+      + ` (версия ${VERSION})`;
     return h('div', { id: DT_TOTAL_ID, class: 'vmdt-ap-total', title: tip },
       h('p', { class: 'vmdt-ap-line' },
         h('b', null, `≈ ${t.total} ОД в день на всех`),
         ` · ${t.chars} ${plural(t.chars, 'персонаж', 'персонажа', 'персонажей')} у ${t.players} ${plural(t.players, 'игрока', 'игроков', 'игроков')}`,
-        moraleDelta ? `, из них мораль${t.moraleLabel ? ` «${t.moraleLabel}»` : ''} ${signed(moraleDelta)}` : ''),
+        moraleDelta ? `, мораль ${moraleName} — по ${signed(t.bonus)} каждому (всего ${signed(moraleDelta)})` : ''),
       skip.length ? h('p', { class: 'vmdt-ap-skip' }, `Не считаются: ${skip.join(', ')}.`) : null);
   }
 
   // Строка — последним абзацем в блоке морали в шапке «Простого» (его рисует React, поэтому только после гидратации).
   function ensureApTotal() {
     if (!isDowntimePage()) return;
-    const host = document.querySelector('.downtime-head .downtime-morale-effects');
+    const host = document.querySelector('.downtime-head .downtime-morale-effects')
+      || document.querySelector('.downtime-morale-effects')
+      || document.querySelector('.downtime-head > div'); // блока морали нет — пишем под описанием страницы
     if (!host || !reactReady(host)) return;
     if (!dtTotal && !dtTotalLoading && !dtTotalError) dtTotalRefresh(false);
     const old = document.getElementById(DT_TOTAL_ID);
@@ -1928,12 +2062,14 @@
         try { profs = new Set(T.HE(extras.full, invBase.rules)); } catch { /* без владений */ }
         const proficient = extras.multitool || !!profs?.has(tool.name);
         const mod = dtToolCheckMod(invBase, char, extras, tool, proficient, exhaustion);
-        res = { mod, note: extras.multitool ? 'мультиинструмент' : proficient ? 'владение' : 'без владения' };
+        res = { mod, proficient, note: extras.multitool ? 'мультиинструмент' : proficient ? 'владение' : 'без владения' };
       } else {
         res = dtSkillCheck(invBase, extras, name, exhaustion);
       }
       if (!Number.isFinite(res.mod)) throw new Error('модификатор не число');
-      res.chance = dtOdds(res.mod, dc).s;
+      res.reliable = res.proficient && hasReliableTalent(invBase, extras.full);
+      if (res.reliable) res.note += ', надёжный талант';
+      res.chance = dtOdds(res.mod, dc, false, res.reliable).s;
     } catch (e) {
       res = { error: e?.message || String(e) };
     }
@@ -1951,7 +2087,8 @@
       style: `--vminv-h:${invHue(check.chance)}`,
       title: `Подсказка закладки «Календарь Вестмарша»: ${name} ${signed(check.mod)} (${check.note}`
         + `${exhaustion > 0 ? `, с истощением −${exhaustion}` : ''}) против СЛ ${dc} — успех ${p}%, провал ${100 - p}%. `
-        + 'Натуральная 20 — всегда успех, натуральная 1 — всегда провал.',
+        + 'Натуральная 20 — всегда успех, натуральная 1 — всегда провал.'
+        + (check.reliable ? ' Надёжный талант: выпавшие 2–9 считаются как 10.' : ''),
     }, h('b', null, `${p}%`), h('small', null, `d20${signed(check.mod)}`));
     node.dataset.key = node.title;
     return node;
@@ -2176,13 +2313,14 @@
     scheduled = true;
     requestAnimationFrame(() => {
       scheduled = false;
-      ensure();
-      ensureCardHints();
-      ensurePourButtons();
-      ensureHistoryBlocks();
-      ensureApTotal();
-      ensureInvestigationOdds();
-      ensureFavorites();
+      // Каждую часть — отдельно: сбой одной (сайт поменял разметку или данные) не должен гасить остальные.
+      for (const fn of [ensure, ensureCardHints, ensurePourButtons, ensureHistoryBlocks, ensureProjectFavs, ensureApTotal, ensureInvestigationOdds, ensureFavorites]) {
+        try {
+          fn();
+        } catch (e) {
+          console.error(`[Календарь Вестмарша ${VERSION}] ${fn.name}:`, e);
+        }
+      }
     });
   }
 
@@ -2279,6 +2417,16 @@ main.main:has(> #vmcal) > :not(#vmcal) { width: auto; max-width: none; margin-in
 [data-theme=dark] .downtime-card .downtime-card-actions button.btn[data-vmdt-check] { border-color: hsl(var(--vmdt-h) var(--vmdt-s, 60%) 55%);
   color: hsl(var(--vmdt-h) var(--vmdt-s, 70%) 72%); background: hsl(var(--vmdt-h) var(--vmdt-s, 60%) 50% / .2); }
 .downtime-card details.downtime-adjustment-history[data-vmdt-empty] { display: none; }
+/* избранные проекты: список у сайта — сетка, order поднимает их наверх, не трогая порядок узлов React */
+.downtime-list > li.downtime-card[data-vmdt-fav] { order: -1; }
+.downtime-card-main > strong > .vmdt-star { display: inline-flex; align-items: center; justify-content: center; width: 1.4em; height: 1.4em;
+  margin: -.2em .3em -.2em -.2em; padding: 0; border: 0; border-radius: 6px; background: none; box-shadow: none; vertical-align: -.15em;
+  font: inherit; font-weight: 400; line-height: 1; color: var(--ink-soft); opacity: .45; cursor: pointer;
+  transition: opacity .15s, color .15s, transform .15s; }
+.downtime-card-main > strong > .vmdt-star[data-on="true"] { color: var(--vmfav-gold); opacity: 1; }
+.downtime-card-main > strong > .vmdt-star:hover, .downtime-card-main > strong > .vmdt-star:focus-visible { opacity: 1; color: var(--vmfav-gold);
+  transform: scale(1.15); outline: none; }
+@media (pointer: coarse) { .downtime-card-main > strong > .vmdt-star { width: 2em; height: 2em; margin: -.5em .1em -.5em -.45em; opacity: .55; } }
 .vmdt-ap-total { margin: .45rem 0 0; padding-top: .4rem; border-top: 1px dashed var(--line); font-size: .84rem; line-height: 1.4; }
 .vmdt-ap-total p { margin: 0; }
 .vmdt-ap-total b { color: var(--ink); }
@@ -2465,6 +2613,12 @@ a:hover > .vmfav-star { opacity: .75; }
   window.addEventListener('storage', (e) => { if (e.key === OWN_KEY) render(); });
   // избранное поменяли в другой вкладке — перестраиваем шапку
   window.addEventListener('storage', (e) => { if (e.key === FAV_KEY) schedule(); });
+  // избранные проекты «Простого» поменяли в другой вкладке — перечитываем
+  window.addEventListener('storage', (e) => {
+    if (e.key !== DT_FAV_KEY) return;
+    dtFavCache = null;
+    schedule();
+  });
   // если страница ещё не «ожила» при запуске — повторяем, когда истечёт запасной срок гидратации
   setTimeout(schedule, HYDRATION_FALLBACK_MS + 100);
   // на «Простое» после нажатий кнопок страницы (проверка, отдых, вклад) пересчитываем подсказку
