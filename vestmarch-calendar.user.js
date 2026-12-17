@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Вестмарш — календарь игр
 // @namespace    https://vestmarch.noncensored.ru/
-// @version      1.14.0
-// @description  Лента-календарь над списком игр (свои игры, отметки «занят», накладки) и на странице «Простой» — подсказки в карточках проектов (проверка или вклад), кнопка «Влить все ОД», избранные проекты (звёздочка) — в самом верху списка, пустая «История ручных изменений» скрыта, под моралью — сколько ОД в день вырабатывают все играющие; на «Расследованиях» — шанс успеха на кнопках проверок. Звёздочки у пунктов меню — избранное в шапке.
+// @version      1.15.0
+// @description  Лента-календарь над списком игр (свои игры, отметки «занят», накладки) и на странице «Простой» — подсказки в карточках проектов (проверка или вклад), кнопка «Влить все ОД», избранные проекты (звёздочка) — в самом верху списка, пустая «История ручных изменений» скрыта, под моралью — сколько ОД в день вырабатывают все играющие; на «Расследованиях» — шанс успеха на кнопках проверок; в «Хранилище» — предметы плиткой и по типам. Звёздочки у пунктов меню — избранное в шапке.
 // @homepageURL  https://malan-x.github.io/vestmarch-calendar/
 // @updateURL    https://malan-x.github.io/vestmarch-calendar/vestmarch-calendar.user.js
 // @downloadURL  https://malan-x.github.io/vestmarch-calendar/vestmarch-calendar.user.js
@@ -15,7 +15,7 @@
 (function () {
   'use strict';
   if (location.hostname !== 'vestmarch.noncensored.ru') return;
-  const VERSION = '1.14.0'; // держать равной @version в шапке
+  const VERSION = '1.15.0'; // держать равной @version в шапке
   if (window.__vmcalLoaded) return; // защита от повторного запуска (скрипт + закладка)
   window.__vmcalLoaded = VERSION; // по ней в консоли видно, какая версия работает на странице
 
@@ -2136,6 +2136,325 @@
     }
   }
 
+  // ---------- «Хранилище»: предметы плиткой и по типам ----------
+  // Сайт рисует предметы списком: ul.char-list (сетка) из li.item-row — картинка (кнопка «открыть полностью»),
+  // название, строка «тип · цена · вес · редкость · ×N», описание до 180 знаков, кнопки мастера. Свой список не рисуем,
+  // а перестраиваем этот: плитка — стилями (картинка, название, количество), порядок по типам — CSS order, заголовки
+  // групп — свои <li> в том же списке (порядок — тоже order, поэтому узлы React не переставляем). Щелчок по плитке
+  // раскрывает её на всю ширину: всё, что показывает сайт (и кнопки мастера), и полное описание — его берём тем же
+  // запросом, что и сайт (economy/FetchBankItems). Тип — первая часть строки под названием, как её пишет сайт
+  // («Тип:» из описания предмета, иначе «Оружие», «Доспех / щит», «Другое»).
+
+  const isStoragePage = () => location.pathname.replace(/\/+$/, '') === '/storage';
+  const ST_PREFS_KEY = 'vmst.view.v1';
+  const ST_LIST_SEL = '.storage-items-zones .storage-collapse-body > ul.char-list';
+  const ST_RARITIES = new Set(['Обычный', 'Необычный', 'Редкий', 'Очень редкий', 'Легендарный', 'Артефакт', 'Варьируется']);
+  // Группы в порядке показа. by: 'type' — только по типу, 'both' — по типу, а если тип общий
+  // (снаряжение, чудесный предмет, другое…) — и по названию (зелье, бомба, свиток…).
+  const ST_GROUPS = [
+    { id: 'weapon', label: 'Оружие', by: 'type', re: /оруж|weapon/i },
+    { id: 'ammo', label: 'Боеприпасы', by: 'both', re: /боеприпас|ammunition|(^|[^а-яё])(стрел[аыу]?|болт[ыов]*|пул[яиь]|дротик[иов]*)([^а-яё]|$)/i },
+    { id: 'armor', label: 'Доспехи и щиты', by: 'type', re: /доспех|брон[яиюе]|щит|armou?r|shield/i },
+    { id: 'bomb', label: 'Бомбы и взрывчатка', by: 'both', re: /бомб|гранат|взрыв|алхимическ\S*\s+огон|bomb|grenade|explosive/i },
+    { id: 'potion', label: 'Зелья', by: 'both', re: /зель|эликсир|настойк|отвар|снадоб|бальзам|potion|elixir/i },
+    { id: 'poison', label: 'Яды', by: 'both', re: /(^|[^а-яё])(яд[ыаоу]?|ядов|ядом|ядовит\S*)([^а-яё]|$)|poison/i },
+    { id: 'scroll', label: 'Свитки', by: 'both', re: /свит(ок|к)|scroll/i },
+    { id: 'ring', label: 'Кольца', by: 'type', re: /кольц|(^|\W)ring(\W|$)/i },
+    { id: 'wand', label: 'Жезлы, палочки, посохи', by: 'type', re: /жезл|палочк|посох|(^|\W)(wand|rod|staff)(\W|$)/i },
+    { id: 'tool', label: 'Инструменты и наборы', by: 'type', re: /инструмент|набор|(^|\W)(tools?|kit)(\W|$)/i },
+    { id: 'food', label: 'Еда и припасы', by: 'both', re: /(^|[^а-яё])(еда|пища|рацион\S*|пайк?и?|паёк)([^а-яё]|$)|(^|\W)(food|rations?)(\W|$)/i },
+    { id: 'material', label: 'Материалы и реагенты', by: 'type', re: /материал|реагент|ингредиент|компонент|сырь/i },
+    { id: 'wondrous', label: 'Чудесные предметы', by: 'type', re: /чудесн|wondrous/i },
+    { id: 'gear', label: 'Снаряжение', by: 'type', re: /снаряжени|(^|\W)(gear|equipment)(\W|$)/i },
+  ];
+  // «Узкие» группы проверяем по типу раньше «широких»: «Чудесный предмет» с названием «Бомба» — это бомба.
+  const ST_BROAD = new Set(['tool', 'food', 'material', 'wondrous', 'gear']);
+  const ST_KIND_LABEL = { weapon: 'Оружие', armor_shield: 'Доспех / щит', other: 'Другое' };
+
+  // Разбор описания — так же, как у сайта: строки «Тип: …», «Цена: …», «Вес: …» могут идти и без переноса.
+  const ST_FIELDS = '(?:Тип|Цена|Вес)';
+  const stNorm = (s) => String(s || '').replace(new RegExp(`([^\\n\\s])(?=${ST_FIELDS}\\s*:)`, 'gi'), '$1\n')
+    .replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n');
+  function stField(desc, name) {
+    const m = stNorm(desc).match(new RegExp(`(?:^|\\n)\\s*${name}\\s*:\\s*([^\\n]+)`, 'i'));
+    const v = (m?.[1]?.trim() ?? '').split(new RegExp(`\\s*(?=${ST_FIELDS}\\s*:)`, 'i'))[0]?.trim() ?? '';
+    return v && v !== '—' && v !== '-' ? v : null;
+  }
+  const stBody = (desc) => stNorm(desc).split('\n').filter((l) => !/^\s*(?:Тип|Цена|Вес)\s*:/i.test(l)).join('\n')
+    .replace(/\n{3,}/g, '\n\n').trim();
+
+  function stGroupOf(typeText, name) {
+    const t = String(typeText || '').trim();
+    const generic = !t || /^(другое|other)$/i.test(t);
+    const at = (g) => ({ id: g.id, label: g.label, rank: ST_GROUPS.indexOf(g) });
+    if (!generic) {
+      const g = ST_GROUPS.find((x) => !ST_BROAD.has(x.id) && x.re.test(t));
+      if (g) return at(g);
+    }
+    const byName = ST_GROUPS.find((x) => x.by === 'both' && x.re.test(name));
+    if (byName) return at(byName);
+    if (!generic) {
+      const g = ST_GROUPS.find((x) => ST_BROAD.has(x.id) && x.re.test(t));
+      if (g) return at(g);
+      const head = t.split(/\s*[(,;:—–]\s*/)[0].trim();
+      if (head) return { id: `type:${head.toLowerCase()}`, label: head[0].toUpperCase() + head.slice(1), rank: ST_GROUPS.length };
+    }
+    return { id: 'other', label: 'Другое', rank: ST_GROUPS.length + 1 };
+  }
+
+  let stPrefsCache = null;
+  function stPrefs() {
+    if (stPrefsCache) return stPrefsCache;
+    let raw = null;
+    try {
+      raw = JSON.parse(localStorage.getItem(ST_PREFS_KEY) || 'null');
+    } catch { /* испорченная запись — по умолчанию */ }
+    stPrefsCache = {
+      view: raw?.view === 'list' ? 'list' : 'tiles',
+      group: typeof raw?.group === 'string' ? raw.group : 'all',
+    };
+    return stPrefsCache;
+  }
+  function stSetPrefs(patch) {
+    stPrefsCache = { ...stPrefs(), ...patch };
+    try {
+      localStorage.setItem(ST_PREFS_KEY, JSON.stringify(stPrefsCache));
+    } catch { /* не запомнится — не беда */ }
+    schedule();
+  }
+
+  // Полные описания: ключ карточки у сайта — id шаблона для предметов с экземплярами, иначе id записи банка.
+  let stData = null;        // { byKey: Map, byName: Map }
+  let stLoading = false;
+  let stFetchedSig = null;  // состояние списка на странице, при котором запросили данные
+  let stOpenKey = null;     // раскрытая плитка
+
+  function stRefresh() {
+    if (stLoading) return;
+    stLoading = true;
+    rpcNs('economy', 'FetchBankItems', [])
+      .then((list) => {
+        const byKey = new Map();
+        const byName = new Map();
+        for (const it of Array.isArray(list) ? list : []) {
+          if (!it) continue;
+          const t = it.template || null;
+          const key = String(t?.instanceMode ? it.templateId : it.id);
+          if (byKey.has(key)) continue;
+          const entry = { name: t?.name ?? '', description: t?.description ?? '', itemKind: t?.itemKind ?? null };
+          byKey.set(key, entry);
+          if (entry.name && !byName.has(entry.name)) byName.set(entry.name, entry);
+        }
+        stData = { byKey, byName };
+      })
+      .catch(() => { /* без полных описаний — останется текст сайта */ })
+      .finally(() => { stLoading = false; schedule(); });
+  }
+
+  function reactKey(el) {
+    try {
+      const fk = Object.keys(el).find((k) => k.startsWith('__reactFiber'));
+      const key = fk ? el[fk]?.key : null;
+      return key != null ? String(key) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function stRowInfo(li) {
+    const body = li.querySelector(':scope > .bank-item-body');
+    const name = body?.querySelector(':scope > strong')?.textContent.trim() || '';
+    const meta = body?.querySelector(':scope > p.muted.tiny:not([style])')?.textContent || '';
+    const segs = meta.split(' · ').map((s) => s.trim()).filter(Boolean);
+    const qtySeg = segs.find((s) => /^×\d+$/.test(s));
+    const rk = reactKey(li);
+    const data = (rk && stData?.byKey.get(rk)) || stData?.byName.get(name) || null;
+    const first = segs[0] || '';
+    const typeText = first && first !== qtySeg && !ST_RARITIES.has(first) && !/^вес\s/.test(first) && first !== 'настройка'
+      ? first
+      : data ? (stField(data.description, 'тип') ?? ST_KIND_LABEL[data.itemKind] ?? null) : null;
+    return {
+      li, body, name, meta, typeText,
+      key: rk ?? `name:${name}`,
+      qty: qtySeg ? Number(qtySeg.slice(1)) : null,
+      group: stGroupOf(typeText, name),
+      full: data ? stBody(data.description) : null,
+    };
+  }
+
+  function stToolbar(view, active, groups, total) {
+    const btn = (label, pressed, onclick, cls, title) => h('button', {
+      type: 'button', class: cls, 'aria-pressed': String(pressed), title, onclick,
+    }, label);
+    return h('div', { class: 'vmst-bar' },
+      h('div', { class: 'vmst-views', role: 'group', 'aria-label': 'Вид' },
+        btn('Плитка', view === 'tiles', () => stSetPrefs({ view: 'tiles' }), 'vmst-view',
+          'Плитка: только картинка и название; щелчок — описание, при наведении — подсказка'),
+        btn('Список', view === 'list', () => stSetPrefs({ view: 'list' }), 'vmst-view', 'Список, как у сайта')),
+      groups.length > 1 ? h('div', { class: 'vmst-chips', role: 'group', 'aria-label': 'Тип предметов' },
+        btn(['Все', h('b', null, String(total))], active === 'all', () => stSetPrefs({ group: 'all' }), 'vmst-chip'),
+        groups.map((g) => btn([g.label, h('b', null, String(g.count))], active === g.id,
+          () => stSetPrefs({ group: active === g.id ? 'all' : g.id }), 'vmst-chip'))) : null);
+  }
+
+  function stOpen(info) {
+    stOpenKey = info ? info.key : null;
+    schedule();
+    if (info) requestAnimationFrame(() => info.li.scrollIntoView({ block: 'nearest', behavior: 'smooth' }));
+  }
+
+  // Щелчки по плитке ловим на перехвате: свёрнутая плитка раскрывается (и картинка не открывается во весь экран),
+  // в раскрытой всё работает как у сайта, а название и «×» сворачивают её.
+  const stBound = new WeakSet();
+  function stBind(ul) {
+    if (stBound.has(ul)) return;
+    stBound.add(ul);
+    const rowOf = (target) => {
+      const li = target instanceof Element ? target.closest('li.item-row') : null;
+      return li && li.parentElement === ul ? li : null;
+    };
+    ul.addEventListener('click', (e) => {
+      if (stPrefs().view !== 'tiles') return;
+      const li = rowOf(e.target);
+      if (!li) return;
+      const open = li.hasAttribute('data-vmst-open');
+      if (open && !e.target.closest('.vmst-close, .bank-item-body > strong')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      stOpen(open ? null : stRowInfo(li));
+    }, true);
+    ul.addEventListener('keydown', (e) => {
+      if (stPrefs().view !== 'tiles') return;
+      const li = rowOf(e.target);
+      if (li && (e.key === 'Enter' || e.key === ' ') && e.target === li && !li.hasAttribute('data-vmst-open')) {
+        e.preventDefault();
+        stOpen(stRowInfo(li));
+      }
+    });
+  }
+  // Escape сворачивает раскрытую плитку, где бы ни был фокус (но не когда открыто окно сайта — его Escape свой).
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || !stOpenKey || !isStoragePage() || document.querySelector('[aria-modal="true"]')) return;
+    const li = document.querySelector('ul.char-list > li.item-row[data-vmst-open]');
+    stOpen(null);
+    li?.focus({ preventScroll: true });
+  });
+
+  function stSetAttr(el, name, value) {
+    if (value == null) {
+      if (el.hasAttribute(name)) el.removeAttribute(name);
+    } else if (el.getAttribute(name) !== value) {
+      el.setAttribute(name, value);
+    }
+  }
+
+  function stEnhance(ul) {
+    stBind(ul);
+    const rows = [...ul.children].filter((li) => li.matches('li.item-row'));
+    const infos = rows.map(stRowInfo);
+    // список на странице поменялся (добавили, удалили предмет) — подтягиваем описания заново
+    const sig = infos.map((r) => `${r.key}|${r.name}|${r.meta}`).join('\n');
+    if (sig !== stFetchedSig && !stLoading) {
+      stFetchedSig = sig;
+      stRefresh();
+    }
+    const { view } = stPrefs();
+    const tiles = view === 'tiles';
+
+    const byId = new Map();
+    for (const r of infos) {
+      const g = byId.get(r.group.id) || { ...r.group, items: [] };
+      g.items.push(r);
+      byId.set(r.group.id, g);
+    }
+    const groups = [...byId.values()].sort((a, b) => a.rank - b.rank || a.label.localeCompare(b.label, 'ru'));
+    for (const g of groups) {
+      g.count = g.items.length;
+      g.items.sort((a, b) => a.name.localeCompare(b.name, 'ru'));
+    }
+    let active = stPrefs().group;
+    if (active !== 'all' && !byId.has(active)) active = 'all';
+    const showHeads = active === 'all' && groups.length > 1;
+
+    // панель над списком
+    const barKey = `${view}|${active}|${groups.map((g) => `${g.id}:${g.label}:${g.count}`).join(',')}|${rows.length}`;
+    let bar = ul.previousElementSibling?.classList.contains('vmst-bar') ? ul.previousElementSibling : null;
+    if (!bar || bar.dataset.key !== barKey) {
+      const fresh = stToolbar(view, active, groups, rows.length);
+      fresh.dataset.key = barKey;
+      if (bar) bar.replaceWith(fresh);
+      else ul.before(fresh);
+    }
+    stSetAttr(ul, 'data-vmst-view', view);
+
+    // заголовки групп — свои <li> в списке сайта
+    const heads = new Map([...ul.querySelectorAll(':scope > li.vmst-group')].map((li) => [li.dataset.group, li]));
+    groups.forEach((g, gi) => {
+      let head = heads.get(g.id);
+      heads.delete(g.id);
+      if (!showHeads) {
+        head?.remove();
+        return;
+      }
+      if (!head) {
+        head = h('li', { class: 'vmst-group', 'data-group': g.id });
+        ul.append(head);
+      }
+      const text = `${g.label} · ${g.count}`;
+      if (head.textContent !== text) head.textContent = text;
+      if (head.style.order !== String(gi * 10000)) head.style.order = String(gi * 10000);
+    });
+    for (const old of heads.values()) old.remove();
+
+    // карточки: порядок, фильтр, плитка
+    groups.forEach((g, gi) => g.items.forEach((r, i) => {
+      const { li } = r;
+      const order = String(gi * 10000 + 1 + i);
+      if (li.style.order !== order) li.style.order = order;
+      stSetAttr(li, 'data-vmst-hidden', active !== 'all' && g.id !== active ? '' : null);
+      const open = tiles && r.key === stOpenKey;
+      stSetAttr(li, 'data-vmst-open', open ? '' : null);
+      stSetAttr(li, 'data-vmst-qty', tiles && r.qty > 1 ? String(r.qty) : null);
+      stSetAttr(li, 'data-vmst-initial', tiles ? (r.name.match(/[\p{L}\p{N}]/u)?.[0] || '•').toUpperCase() : null);
+      stSetAttr(li, 'tabindex', tiles ? '0' : null);
+      const tip = tiles && !open
+        ? [r.name, [r.typeText, r.qty > 1 ? `×${r.qty}` : null].filter(Boolean).join(' · '),
+          (r.full ?? r.body?.querySelector(':scope > p[style]')?.textContent ?? '').slice(0, 700)].filter(Boolean).join('\n\n')
+        : null;
+      stSetAttr(li, 'title', tip);
+      // полное описание в раскрытой плитке вместо обрезанного сайтом
+      const short = r.body?.querySelector(':scope > p[style]') || null;
+      let full = r.body?.querySelector(':scope > .vmst-desc') || null;
+      const wantFull = open && r.full && r.full.length > (short?.textContent.length ?? 0);
+      if (wantFull) {
+        if (!full) full = h('p', { class: 'muted tiny vmst-desc' });
+        if (full.textContent !== r.full) full.textContent = r.full;
+        const anchor = short || r.body.querySelector(':scope > p.muted.tiny:not([style])') || r.body.querySelector(':scope > strong');
+        if (anchor && anchor.nextElementSibling !== full) anchor.after(full);
+      } else {
+        full?.remove();
+      }
+      if (short) stSetAttr(short, 'data-vmst-short', wantFull ? '' : null);
+      let close = li.querySelector(':scope > .vmst-close');
+      if (open && !close) {
+        close = h('button', { type: 'button', class: 'vmst-close', title: 'Свернуть', 'aria-label': 'Свернуть' }, '×');
+        li.append(close);
+      } else if (!open) {
+        close?.remove();
+      }
+    }));
+  }
+
+  function ensureStorageView() {
+    for (const bar of document.querySelectorAll('.vmst-bar')) {
+      if (!isStoragePage() || !bar.nextElementSibling?.matches('ul.char-list')) bar.remove(); // список убрали — и панель
+    }
+    if (!isStoragePage()) return;
+    for (const ul of document.querySelectorAll(ST_LIST_SEL)) {
+      if (reactReady(ul)) stEnhance(ul);
+    }
+  }
+
   // ---------- встраивание в страницу ----------
 
   const isGamesPage =() => location.pathname.replace(/\/+$/, '') === '/games';
@@ -2314,7 +2633,7 @@
     requestAnimationFrame(() => {
       scheduled = false;
       // Каждую часть — отдельно: сбой одной (сайт поменял разметку или данные) не должен гасить остальные.
-      for (const fn of [ensure, ensureCardHints, ensurePourButtons, ensureHistoryBlocks, ensureProjectFavs, ensureApTotal, ensureInvestigationOdds, ensureFavorites]) {
+      for (const fn of [ensure, ensureCardHints, ensurePourButtons, ensureHistoryBlocks, ensureProjectFavs, ensureApTotal, ensureInvestigationOdds, ensureStorageView, ensureFavorites]) {
         try {
           fn();
         } catch (e) {
@@ -2427,6 +2746,55 @@ main.main:has(> #vmcal) > :not(#vmcal) { width: auto; max-width: none; margin-in
 .downtime-card-main > strong > .vmdt-star:hover, .downtime-card-main > strong > .vmdt-star:focus-visible { opacity: 1; color: var(--vmfav-gold);
   transform: scale(1.15); outline: none; }
 @media (pointer: coarse) { .downtime-card-main > strong > .vmdt-star { width: 2em; height: 2em; margin: -.5em .1em -.5em -.45em; opacity: .55; } }
+/* «Хранилище»: вид, типы, плитка */
+.vmst-bar { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .85rem; margin: 0 0 .8rem; }
+.vmst-views { display: inline-flex; flex: none; border: 1px solid var(--line); border-radius: 999px; overflow: hidden; background: var(--control-bg-panel); }
+.vmst-views .vmst-view { border: 0; border-radius: 0; background: none; padding: .32rem .8rem; font: inherit; font-size: .85rem; font-weight: 600;
+  color: var(--ink-soft); cursor: pointer; box-shadow: none; }
+.vmst-views .vmst-view + .vmst-view { border-left: 1px solid var(--line); }
+.vmst-views .vmst-view[aria-pressed="true"] { background: var(--moss); color: var(--text-on-accent); }
+.vmst-chips { display: flex; flex-wrap: wrap; gap: .35rem; min-width: 0; }
+.vmst-chip { display: inline-flex; align-items: center; gap: .35rem; border: 1px solid var(--line); border-radius: 999px; background: var(--control-bg-panel);
+  padding: .24rem .7rem; font: inherit; font-size: .82rem; color: var(--ink-soft); cursor: pointer; box-shadow: none; }
+.vmst-chip b { font-weight: 600; opacity: .65; }
+.vmst-chip:hover { border-color: var(--moss); color: var(--ink); }
+.vmst-chip[aria-pressed="true"] { background: var(--moss); border-color: var(--moss); color: var(--text-on-accent); }
+.vmst-chip[aria-pressed="true"] b { opacity: .85; }
+ul.char-list > li.vmst-group { display: block; grid-column: 1 / -1; margin: .35rem 0 -.2rem; padding: 0 .1rem; border: 0; border-radius: 0;
+  background: none; box-shadow: none; font-size: .78rem; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: var(--ink-soft); }
+ul.char-list > li.vmst-group:first-child, ul.char-list > li.vmst-group[style*="order: 0"] { margin-top: 0; }
+ul.char-list > li[data-vmst-hidden] { display: none !important; }
+ul.char-list[data-vmst-view="tiles"] { grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr)); gap: .6rem; }
+ul.char-list[data-vmst-view="tiles"] > li.item-row:not([data-vmst-open]) { display: flex; flex-direction: column; align-items: stretch;
+  justify-content: flex-start; gap: .45rem; position: relative; padding: .5rem; cursor: pointer; transition: border-color .15s, box-shadow .15s; }
+ul.char-list[data-vmst-view="tiles"] > li.item-row:not([data-vmst-open]):hover { border-color: var(--moss); }
+ul.char-list[data-vmst-view="tiles"] > li.item-row:not([data-vmst-open]):focus-visible { outline: 2px solid var(--moss); outline-offset: 2px; }
+ul.char-list[data-vmst-view="tiles"] > li.item-row:not([data-vmst-open]) .item-thumb { width: 100%; aspect-ratio: 1; cursor: pointer; }
+ul.char-list[data-vmst-view="tiles"] > li.item-row:not([data-vmst-open]) .bank-item-body > :not(strong) { display: none !important; }
+ul.char-list[data-vmst-view="tiles"] > li.item-row:not([data-vmst-open]) .bank-item-body > strong { display: block; font-size: .9rem;
+  line-height: 1.25; overflow-wrap: anywhere; }
+/* без картинки — квадрат с первой буквой, чтобы плитки были одной высоты */
+ul.char-list[data-vmst-view="tiles"] > li.item-row:not([data-vmst-open]):not(.has-thumb)::before { content: attr(data-vmst-initial);
+  display: grid; place-items: center; width: 100%; aspect-ratio: 1; border-radius: 8px;
+  background: color-mix(in srgb, var(--fog, #ccc) 40%, transparent); color: color-mix(in srgb, var(--ink-soft) 70%, transparent);
+  font-family: Fraunces, Georgia, serif; font-size: 2.6rem; line-height: 1; }
+ul.char-list[data-vmst-view="tiles"] > li.item-row[data-vmst-open]:focus { outline: none; }
+ul.char-list[data-vmst-view="tiles"] > li.item-row[data-vmst-qty]:not([data-vmst-open])::after { content: "×" attr(data-vmst-qty);
+  position: absolute; top: .35rem; right: .35rem; padding: .05rem .42rem; border-radius: 999px; background: var(--moss);
+  color: var(--text-on-accent); font-size: .75rem; font-weight: 700; line-height: 1.35; pointer-events: none; }
+ul.char-list[data-vmst-view="tiles"] > li.item-row[data-vmst-open] { grid-column: 1 / -1; position: relative; padding-right: 3rem;
+  border-color: var(--moss); box-shadow: 0 0 0 2px color-mix(in srgb, var(--moss) 22%, transparent); }
+ul.char-list[data-vmst-view="tiles"] > li.item-row[data-vmst-open] .bank-item-body > strong { cursor: pointer; }
+ul.char-list > li.item-row p[data-vmst-short] { display: none; }
+.vmst-desc { white-space: pre-line; }
+.vmst-close { position: absolute; top: .5rem; right: .5rem; display: grid; place-items: center; width: 2rem; height: 2rem; padding: 0;
+  border: 1px solid var(--line); border-radius: 999px; background: var(--control-bg-panel); color: var(--ink-soft); font: inherit;
+  font-size: 1.2rem; line-height: 1; cursor: pointer; box-shadow: none; }
+.vmst-close:hover, .vmst-close:focus-visible { color: var(--ink); border-color: var(--moss); outline: none; }
+@media (max-width: 720px) {
+  ul.char-list[data-vmst-view="tiles"] { grid-template-columns: repeat(auto-fill, minmax(7.25rem, 1fr)); gap: .5rem; }
+  .vmst-bar { gap: .45rem; }
+}
 .vmdt-ap-total { margin: .45rem 0 0; padding-top: .4rem; border-top: 1px dashed var(--line); font-size: .84rem; line-height: 1.4; }
 .vmdt-ap-total p { margin: 0; }
 .vmdt-ap-total b { color: var(--ink); }
@@ -2615,6 +2983,11 @@ a:hover > .vmfav-star { opacity: .75; }
   window.addEventListener('storage', (e) => { if (e.key === FAV_KEY) schedule(); });
   // избранные проекты «Простого» поменяли в другой вкладке — перечитываем
   window.addEventListener('storage', (e) => {
+    if (e.key === ST_PREFS_KEY) { // вид «Хранилища» поменяли в другой вкладке
+      stPrefsCache = null;
+      schedule();
+      return;
+    }
     if (e.key !== DT_FAV_KEY) return;
     dtFavCache = null;
     schedule();
